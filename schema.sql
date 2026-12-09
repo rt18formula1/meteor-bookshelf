@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
   sub_source TEXT NOT NULL DEFAULT '',       -- 権利の取得方法: stripe | code | admin
   stripe_customer_id TEXT NOT NULL DEFAULT '',
   stripe_subscription_id TEXT NOT NULL DEFAULT '',
+  sub_cancel_at_period_end INTEGER NOT NULL DEFAULT 0, -- Stripe解約予約中なら1
   public_share_id TEXT NOT NULL DEFAULT '',  -- 本棚全体の公開URL用（15文字のランダム文字列。空は未発行）
   is_public INTEGER NOT NULL DEFAULT 0,      -- 本棚全体の公開（1=公開、0=非公開）
   created_at INTEGER NOT NULL

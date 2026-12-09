@@ -41,6 +41,8 @@ function subscriptionInfo(user) {
     unlimited: isUnlimitedEnd(periodEnd),
     source: (user && user.sub_source) || "",
     is_admin: isAdminUser(user),
+    cancel_at_period_end: !!(user && user.sub_cancel_at_period_end),
+    can_cancel: !!(user && user.stripe_subscription_id && periodEnd > nowSec()),
   };
 }
 /* 無期限を表すセンチネル値（2100-01-01 UTC）。sub_period_end がこれ以上なら「無期限」として扱う */
@@ -147,7 +149,7 @@ async function currentUser(request, env) {
   const uid = payload.sub;
   const email = String(payload.email).toLowerCase();
   /* Notion 連携設定・サブスクリプション状態も含めて返す（内部利用のみ。API レスポンスに出す場合は呼び出し側で絞ること） */
-  const cols = "id, email, notion_token, notion_db_id, notion_enabled, sheets_id, sheets_url, sub_period_end, sub_source, stripe_customer_id, stripe_subscription_id";
+  const cols = "id, email, notion_token, notion_db_id, notion_enabled, sheets_id, sheets_url, sub_period_end, sub_source, sub_cancel_at_period_end, stripe_customer_id, stripe_subscription_id";
   let user = await env.DB.prepare(`SELECT ${cols} FROM users WHERE firebase_uid = ?`).bind(uid).first();
   if (user) return user;
   user = await env.DB.prepare(`SELECT ${cols} FROM users WHERE email = ?`).bind(email).first();
@@ -158,7 +160,7 @@ async function currentUser(request, env) {
   const res = await env.DB.prepare(
     "INSERT INTO users (email, pass_hash, salt, firebase_uid, created_at) VALUES (?, '', '', ?, ?)"
   ).bind(email, uid, Math.floor(Date.now() / 1000)).run();
-  return { id: res.meta.last_row_id, email, notion_token: "", notion_db_id: "", notion_enabled: 0, sheets_id: "", sheets_url: "", sub_period_end: 0, sub_source: "", stripe_customer_id: "", stripe_subscription_id: "" };
+  return { id: res.meta.last_row_id, email, notion_token: "", notion_db_id: "", notion_enabled: 0, sheets_id: "", sheets_url: "", sub_period_end: 0, sub_source: "", sub_cancel_at_period_end: 0, stripe_customer_id: "", stripe_subscription_id: "" };
 }
 
 /* ---------- folders ---------- */
@@ -201,6 +203,7 @@ function ensureSchema(env) {
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_public_share ON users(public_share_id) WHERE public_share_id != ''",
         "ALTER TABLE items ADD COLUMN format TEXT",
         "ALTER TABLE items ADD COLUMN height_mm INTEGER",
+        "ALTER TABLE users ADD COLUMN sub_cancel_at_period_end INTEGER NOT NULL DEFAULT 0",
       ];
       for (const sql of stmts) {
         try { await env.DB.prepare(sql).run(); } catch (_) { /* 既存の列・表・索引はエラーを無視 */ }
@@ -1195,6 +1198,39 @@ async function billingCheckout(request, env, user) {
   }
 }
 
+/* 解約予約／解約予約の取消。どちらも現在の契約期間末までは利用でき、
+   次回以降の自動更新だけを止める／再開する。メール連絡は不要。 */
+async function billingCancelState(request, env, user, cancelAtPeriodEnd) {
+  if (!env.STRIPE_SECRET_KEY) {
+    return json({ ok: false, code: "stripe_not_configured", error: "決済は現在準備中です" });
+  }
+  if (!user.stripe_subscription_id) {
+    return json({ ok: false, code: "no_subscription", error: "解約できる有料プランがありません" }, 400);
+  }
+  try {
+    const sub = await stripeApi(
+      env,
+      "POST",
+      `/subscriptions/${encodeURIComponent(user.stripe_subscription_id)}`,
+      { cancel_at_period_end: cancelAtPeriodEnd ? "true" : "false" }
+    );
+    const periodEnd = stripePeriodEnd(sub) || user.sub_period_end || 0;
+    await env.DB.prepare(
+      "UPDATE users SET sub_period_end = ?, sub_cancel_at_period_end = ? WHERE id = ?"
+    ).bind(periodEnd, sub.cancel_at_period_end ? 1 : 0, user.id).run();
+    return json({
+      ok: true,
+      subscription: subscriptionInfo({
+        ...user,
+        sub_period_end: periodEnd,
+        sub_cancel_at_period_end: sub.cancel_at_period_end ? 1 : 0,
+      }),
+    });
+  } catch (e) {
+    return json({ ok: false, error: e.message || String(e) });
+  }
+}
+
 async function hmacSha256Hex(key, msg) {
   const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(msg));
@@ -1239,20 +1275,20 @@ async function billingWebhook(request, env) {
       if (userId && s.subscription) {
         const sub = await stripeApi(env, "GET", `/subscriptions/${encodeURIComponent(s.subscription)}`);
         await env.DB.prepare(
-          "UPDATE users SET stripe_customer_id = ?, stripe_subscription_id = ?, sub_period_end = ?, sub_source = 'stripe' WHERE id = ?"
-        ).bind(String(s.customer || ""), String(s.subscription), stripePeriodEnd(sub), userId).run();
+          "UPDATE users SET stripe_customer_id = ?, stripe_subscription_id = ?, sub_period_end = ?, sub_source = 'stripe', sub_cancel_at_period_end = ? WHERE id = ?"
+        ).bind(String(s.customer || ""), String(s.subscription), stripePeriodEnd(sub), sub.cancel_at_period_end ? 1 : 0, userId).run();
       }
     } else if (event.type === "customer.subscription.updated") {
       const sub = event.data.object || {};
       if (sub.id) {
-        await env.DB.prepare("UPDATE users SET sub_period_end = ? WHERE stripe_subscription_id = ?")
-          .bind(stripePeriodEnd(sub), String(sub.id)).run();
+        await env.DB.prepare("UPDATE users SET sub_period_end = ?, sub_cancel_at_period_end = ? WHERE stripe_subscription_id = ?")
+          .bind(stripePeriodEnd(sub), sub.cancel_at_period_end ? 1 : 0, String(sub.id)).run();
       }
     } else if (event.type === "customer.subscription.deleted") {
       const sub = event.data.object || {};
       if (sub.id) {
         /* 期間終了までは使えるよう sub_period_end はそのまま。紐付けだけ解除する */
-        await env.DB.prepare("UPDATE users SET stripe_subscription_id = '' WHERE stripe_subscription_id = ?")
+        await env.DB.prepare("UPDATE users SET stripe_subscription_id = '', sub_cancel_at_period_end = 0 WHERE stripe_subscription_id = ?")
           .bind(String(sub.id)).run();
       }
     }
@@ -1935,6 +1971,8 @@ export default {
         if (path === "/api/settings/public-collection" && request.method === "PUT") return updatePublicCollectionSettings(request, env, user);
         if (path === "/api/license/redeem" && request.method === "POST") return redeemLicense(request, env, user);
         if (path === "/api/billing/checkout" && request.method === "POST") return billingCheckout(request, env, user);
+        if (path === "/api/billing/cancel" && request.method === "POST") return billingCancelState(request, env, user, true);
+        if (path === "/api/billing/resume" && request.method === "POST") return billingCancelState(request, env, user, false);
         /* 管理 API（ハンドラ側でも管理者チェックを行う） */
         if (path === "/api/admin/users" && request.method === "GET") return adminListUsers(env, user);
         if (path === "/api/admin/codes" && request.method === "GET") return adminListCodes(env, user);

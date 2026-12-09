@@ -137,7 +137,10 @@ export default function LoginScreen() {
               </>
             )}
           </p>
-          <p className="app-credit">© Meteor Creator Studio</p>
+          <p className="app-credit">
+            <a href="/legal/commerce-disclosure">特定商取引法に基づく表記</a>
+            <br />© Meteor Creator Studio
+          </p>
         </div>
       </div>
     </div>

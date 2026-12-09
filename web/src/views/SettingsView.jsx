@@ -34,7 +34,7 @@ function subStatusText(sub) {
   if (sub.unlimited || (sub.period_end || 0) >= SUB_UNLIMITED_END) {
     return `有効（無期限${src ? `・取得方法: ${src}` : ""}）`;
   }
-  return `有効（${fmtSubDate(sub.period_end)} まで${src ? `・取得方法: ${src}` : ""}）`;
+  return `有効（${fmtSubDate(sub.period_end)} まで${sub.cancel_at_period_end ? "・解約予約済み" : ""}${src ? `・取得方法: ${src}` : ""}）`;
 }
 
 /* エクスポートプラン（サブスクリプション）カード。
@@ -46,6 +46,8 @@ function PlanCard({ subscription, onChanged }) {
   const [redeemResult, setRedeemResult] = useState(null); // { ok, message }
   const [checkingOut, setCheckingOut] = useState(false);
   const [checkoutMsg, setCheckoutMsg] = useState("");
+  const [changingCancel, setChangingCancel] = useState(false);
+  const [cancelMsg, setCancelMsg] = useState("");
 
   const redeem = async () => {
     if (!code.trim()) return;
@@ -89,6 +91,33 @@ function PlanCard({ subscription, onChanged }) {
     }
   };
 
+  const changeCancelState = async (cancel) => {
+    const until = subscription?.period_end ? fmtSubDate(subscription.period_end) : "契約期間末";
+    const message = cancel
+      ? `エクスポートプランの解約を予約しますか？\n${until}までは利用でき、次回以降の請求はありません。`
+      : "解約予約を取り消して、自動更新を再開しますか？";
+    if (!window.confirm(message)) return;
+    setChangingCancel(true);
+    setCancelMsg("");
+    try {
+      const r = await apiJson(cancel ? "/api/billing/cancel" : "/api/billing/resume", "POST", {});
+      if (r.ok) {
+        const text = cancel
+          ? `解約を予約しました。${until}までは利用できます。`
+          : "解約予約を取り消しました。自動更新が再開されます。";
+        setCancelMsg(text);
+        toast(text);
+        if (onChanged) onChanged();
+      } else {
+        setCancelMsg(r.error || "手続きを完了できませんでした");
+      }
+    } catch (e) {
+      setCancelMsg(e.message);
+    } finally {
+      setChangingCancel(false);
+    }
+  };
+
   return (
     <div className="card">
       <h3>エクスポートプラン</h3>
@@ -113,9 +142,23 @@ function PlanCard({ subscription, onChanged }) {
         <button className="btn-primary" onClick={redeem} disabled={redeeming || !code.trim()}>
           {redeeming ? "確認中…" : "有効化する"}
         </button>
-        <button className="btn-secondary" onClick={checkout} disabled={checkingOut}>
-          {checkingOut ? "決済画面へ移動中…" : "サブスクリプションに登録する"}
-        </button>
+        {subscription?.can_cancel ? (
+          <button
+            className="btn-secondary"
+            onClick={() => changeCancelState(!subscription.cancel_at_period_end)}
+            disabled={changingCancel}
+          >
+            {changingCancel
+              ? "手続き中…"
+              : subscription.cancel_at_period_end
+                ? "解約予約を取り消す"
+                : "解約を予約する"}
+          </button>
+        ) : (
+          <button className="btn-secondary" onClick={checkout} disabled={checkingOut}>
+            {checkingOut ? "決済画面へ移動中…" : "サブスクリプションに登録する"}
+          </button>
+        )}
       </div>
       {redeemResult && (
         <p className="small" style={{ marginTop: 10, color: redeemResult.ok ? "#2e6b2e" : "#b03030" }}>
@@ -127,6 +170,7 @@ function PlanCard({ subscription, onChanged }) {
           {checkoutMsg}
         </p>
       )}
+      {cancelMsg && <p className="small" style={{ marginTop: 10 }}>{cancelMsg}</p>}
     </div>
   );
 }

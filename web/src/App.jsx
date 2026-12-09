@@ -12,6 +12,7 @@ import MemosView from "./views/MemosView.jsx";
 import SettingsView from "./views/SettingsView.jsx";
 import AdminView from "./views/AdminView.jsx";
 import PromoView from "./views/PromoView.jsx";
+import CommerceDisclosureView from "./views/CommerceDisclosureView.jsx";
 import PublicView from "./views/PublicView.jsx";
 import ItemDetailModal from "./components/ItemDetailModal.jsx";
 import ItemFormModal from "./components/ItemFormModal.jsx";
@@ -52,6 +53,11 @@ export default function App() {
   /* /lp は公開プロモーションページ（ログイン不要） */
   if (window.location.pathname === "/lp") {
     return <PromoView />;
+  }
+
+  /* 特定商取引法に基づく表記（ログイン不要） */
+  if (window.location.pathname === "/legal/commerce-disclosure") {
+    return <CommerceDisclosureView />;
   }
 
   /* /s/:shareId は公開フォルダページ（ログイン不要・読み取り専用） */
