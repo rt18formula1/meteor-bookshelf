@@ -81,8 +81,8 @@ CREATE INDEX IF NOT EXISTS idx_item_folders_item ON item_folders(item_id);
 
 ### URLと識別子
 
-- フォルダの公開URLは `/s/:shareId`（例：`https://meteor-bookshelf.rb18vcarb.workers.dev/s/Ab3dEf9Gh2JkLm4`）。
-- 本棚全体の公開URLは `/s/all/:shareId`（例：`https://meteor-bookshelf.rb18vcarb.workers.dev/s/all/Ab3dEf9Gh2JkLm4`）。
+- フォルダの公開URLは `/s/:shareId`（例：`https://bookshelf.meteora-cs.com/s/Ab3dEf9Gh2JkLm4`）。
+- 本棚全体の公開URLは `/s/all/:shareId`（例：`https://bookshelf.meteora-cs.com/s/all/Ab3dEf9Gh2JkLm4`）。
 - `share_id` は15文字のランダム文字列（紛らわしい文字を除いた57文字の英数字、約87ビット）。
   フォルダの内部ID・ユーザーの内部IDは晒さない。
 - デフォルトは非公開。公開はフォルダ管理モーダルまたは共有モーダルで切り替える。

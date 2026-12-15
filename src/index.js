@@ -1922,6 +1922,17 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     try {
+      /* ドメイン移行（2026-12-15）: 旧 workers.dev ホストへのアクセスは新ドメインへ301。
+         パス・クエリは保持する。ただし非GET/HEADはリダイレクトしない
+         （301でPOSTがGET化して壊れるため。特に Stripe Webhook
+         POST /api/billing/webhook は旧URL宛てでもそのまま受信できるよう除外し、
+         旧ホストのAPI呼び出しも従来どおり処理する）。 */
+      if (url.hostname === "meteor-bookshelf.rb18vcarb.workers.dev"
+          && (request.method === "GET" || request.method === "HEAD")
+          && path !== "/api/billing/webhook") {
+        return Response.redirect("https://bookshelf.meteora-cs.com" + path + url.search, 301);
+      }
+
       /* 旧自前認証エンドポイントは廃止（認証は Firebase Authentication） */
       if (path === "/api/auth/register" || path === "/api/auth/login" || path === "/api/auth/logout") {
         return err("Not Found", 404);
