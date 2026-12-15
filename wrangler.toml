@@ -8,6 +8,9 @@ FIREBASE_PROJECT_ID = "meteor-bookshelf"
 [assets]
 directory = "./web/dist"
 binding = "ASSETS"
+# 旧 workers.dev ホストからの301リダイレクトを静的アセット（/ や /sitemap.xml 等）にも
+# 効かせるため、まずWorkerを通す。Worker側で ASSETS へフォールスルーする
+run_worker_first = true
 
 [[d1_databases]]
 binding = "DB"
