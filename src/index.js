@@ -204,6 +204,18 @@ function ensureSchema(env) {
         "ALTER TABLE items ADD COLUMN format TEXT",
         "ALTER TABLE items ADD COLUMN height_mm INTEGER",
         "ALTER TABLE users ADD COLUMN sub_cancel_at_period_end INTEGER NOT NULL DEFAULT 0",
+        `CREATE TABLE IF NOT EXISTS api_keys (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id),
+          key_hash TEXT NOT NULL UNIQUE,
+          key_hint TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER,
+          revoked INTEGER NOT NULL DEFAULT 0
+        )`,
+        "CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, revoked)",
+        "CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)",
       ];
       for (const sql of stmts) {
         try { await env.DB.prepare(sql).run(); } catch (_) { /* 既存の列・表・索引はエラーを無視 */ }
@@ -1917,6 +1929,238 @@ async function serveLpPage(request, env) {
 }
 
 /* ---------- router ---------- */
+
+/* ---------- MCP連携（APIキー + Streamable HTTP） ---------- */
+/* 読み取り専用。エクスポートプラン加入者（管理者含む）のみ利用可。
+   キーは平文を保存せず SHA-256 ハッシュのみ。平文は発行時のみ返す。 */
+const API_KEY_PREFIX = "mbsh_";
+const API_KEY_MAX_PER_USER = 5;
+const mcpRate = new Map(); // keyId -> { windowStart, count }（isolate内・簡易制限）
+
+function generateApiKeyPlain() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return API_KEY_PREFIX + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function listApiKeys(env, user) {
+  const rows = await env.DB.prepare(
+    "SELECT id, key_hint, name, created_at, last_used_at, revoked FROM api_keys WHERE user_id = ? ORDER BY created_at DESC"
+  ).bind(user.id).all();
+  return json({ ok: true, keys: rows.results || [], mcp_url: "https://bookshelf.meteora-cs.com/mcp" });
+}
+
+async function createApiKey(request, env, user) {
+  if (!hasExportAccess(user)) return subRequiredResponse();
+  const b = await request.json().catch(() => ({}));
+  const name = String(b.name || "").trim().slice(0, 60);
+  const active = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM api_keys WHERE user_id = ? AND revoked = 0"
+  ).bind(user.id).first();
+  if ((active?.c || 0) >= API_KEY_MAX_PER_USER) {
+    return err(`有効なAPIキーは最大${API_KEY_MAX_PER_USER}件までです。不要なキーを失効してください`, 400);
+  }
+  const plain = generateApiKeyPlain();
+  const hash = await sha256Hex(plain);
+  const res = await env.DB.prepare(
+    "INSERT INTO api_keys (user_id, key_hash, key_hint, name, created_at) VALUES (?, ?, ?, ?, ?)"
+  ).bind(user.id, hash, plain.slice(-4), name, nowSec()).run();
+  return json({ ok: true, id: res.meta.last_row_id, api_key: plain, name, mcp_url: "https://bookshelf.meteora-cs.com/mcp" });
+}
+
+async function revokeApiKey(env, user, id) {
+  const res = await env.DB.prepare(
+    "UPDATE api_keys SET revoked = 1 WHERE id = ? AND user_id = ? AND revoked = 0"
+  ).bind(id, user.id).run();
+  if (!res.meta || res.meta.changes === 0) return err("見つかりません", 404);
+  return json({ ok: true });
+}
+
+/* APIキーからユーザーを解決する。失効・プラン切れは null */
+async function userFromApiKey(request, env) {
+  const authz = request.headers.get("Authorization") || "";
+  const m = authz.match(/^Bearer\s+(.+)$/i);
+  if (!m) return null;
+  const plain = m[1].trim();
+  if (!plain.startsWith(API_KEY_PREFIX)) return null;
+  const hash = await sha256Hex(plain);
+  const row = await env.DB.prepare(
+    `SELECT k.id AS key_id, u.id, u.email, u.sub_period_end, u.sub_source
+     FROM api_keys k JOIN users u ON u.id = k.user_id
+     WHERE k.key_hash = ? AND k.revoked = 0`
+  ).bind(hash).first();
+  if (!row) return null;
+  if (!hasExportAccess(row)) return { _planRequired: true };
+  return row;
+}
+
+function mcpRateLimited(keyId) {
+  const now = Date.now();
+  const cur = mcpRate.get(keyId);
+  if (!cur || now - cur.windowStart >= 60000) {
+    mcpRate.set(keyId, { windowStart: now, count: 1 });
+    return false;
+  }
+  cur.count += 1;
+  return cur.count > 60;
+}
+
+const MCP_ITEM_COLS = "id, type, title, creator, publisher, isbn, catno, edition, price, location, category, format, height_mm, status, prog_cur, prog_total, created_at, updated_at";
+function mcpItemOut(r) {
+  if (!r) return null;
+  return {
+    id: r.id, type: r.type, title: r.title, creator: r.creator || "",
+    publisher: r.publisher || "", isbn: r.isbn || "", catno: r.catno || "",
+    edition: r.edition || "", price: r.price || "", location: r.location || "",
+    category: r.category || "", format: r.format || "", height_mm: r.height_mm ?? null,
+    status: r.status, progress: { current: r.prog_cur || 0, total: r.prog_total || 0 },
+    created_at: r.created_at, updated_at: r.updated_at,
+  };
+}
+
+const MCP_TOOLS = [
+  {
+    name: "search_items",
+    description: "蔵書をタイトル・作者／アーティスト・出版社・ISBN・規格品番・カテゴリー・保有場所で検索します。「あの本、持ってたっけ？」の確認に使えます。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "検索キーワード（部分一致）" },
+        type: { type: "string", enum: ["book", "cd", "dvd", "magazine", "other"], description: "種別で絞り込む場合" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "最大件数（既定20）" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "list_items",
+    description: "蔵書一覧をページングで取得します。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        type: { type: "string", enum: ["book", "cd", "dvd", "magazine", "other"] },
+        category: { type: "string", description: "カテゴリー（完全一致）" },
+        status: { type: "string", enum: ["unread", "reading", "done"] },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "最大件数（既定20）" },
+        offset: { type: "integer", minimum: 0, description: "取得開始位置（既定0）" },
+      },
+    },
+  },
+  {
+    name: "get_item",
+    description: "IDを指定して蔵書1件の詳細を取得します。",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "integer", description: "アイテムID" } },
+      required: ["id"],
+    },
+  },
+];
+
+async function mcpCallTool(env, user, name, args) {
+  const clampLimit = (v, dflt) => Math.min(Math.max(parseInt(v) || dflt, 1), 100);
+  if (name === "search_items") {
+    const q = String(args?.query || "").trim();
+    if (!q) throw new Error("query が必要です");
+    let where = "WHERE user_id = ? AND (title LIKE ? OR creator LIKE ? OR publisher LIKE ? OR isbn LIKE ? OR catno LIKE ? OR category LIKE ? OR location LIKE ?)";
+    const like = `%${q}%`;
+    const binds = [user.id, like, like, like, like, like, like, like];
+    if (args?.type && ["book", "cd", "dvd", "magazine", "other"].includes(args.type)) {
+      where += " AND type = ?"; binds.push(args.type);
+    }
+    const limit = clampLimit(args?.limit, 20);
+    const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM items ${where}`).bind(...binds).first();
+    const rows = await env.DB.prepare(
+      `SELECT ${MCP_ITEM_COLS} FROM items ${where} ORDER BY title ASC, id ASC LIMIT ?`
+    ).bind(...binds, limit).all();
+    return { total: total.c, items: (rows.results || []).map(mcpItemOut) };
+  }
+  if (name === "list_items") {
+    let where = "WHERE user_id = ?";
+    const binds = [user.id];
+    if (args?.type && ["book", "cd", "dvd", "magazine", "other"].includes(args.type)) { where += " AND type = ?"; binds.push(args.type); }
+    if (args?.category) { where += " AND category = ?"; binds.push(String(args.category)); }
+    if (args?.status && ["unread", "reading", "done"].includes(args.status)) { where += " AND status = ?"; binds.push(args.status); }
+    const limit = clampLimit(args?.limit, 20);
+    const offset = Math.max(parseInt(args?.offset) || 0, 0);
+    const total = await env.DB.prepare(`SELECT COUNT(*) AS c FROM items ${where}`).bind(...binds).first();
+    const rows = await env.DB.prepare(
+      `SELECT ${MCP_ITEM_COLS} FROM items ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+    ).bind(...binds, limit, offset).all();
+    return { total: total.c, limit, offset, items: (rows.results || []).map(mcpItemOut) };
+  }
+  if (name === "get_item") {
+    const id = parseInt(args?.id);
+    if (!Number.isInteger(id) || id <= 0) throw new Error("id が不正です");
+    const row = await env.DB.prepare(
+      `SELECT ${MCP_ITEM_COLS} FROM items WHERE id = ? AND user_id = ?`
+    ).bind(id, user.id).first();
+    if (!row) throw new Error("見つかりません");
+    return { item: mcpItemOut(row) };
+  }
+  throw new Error("不明なツールです: " + name);
+}
+
+function mcpResult(id, result) {
+  return json({ jsonrpc: "2.0", id, result });
+}
+function mcpError(id, code, message, status = 200) {
+  return json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
+}
+
+/* POST /mcp（Streamable HTTP、ステートレスJSON応答） */
+async function handleMcp(request, env, ctx) {
+  if (request.method === "GET" || request.method === "DELETE") {
+    return json({ error: "このMCPサーバーはPOSTのみ対応しています" }, 405, { Allow: "POST" });
+  }
+  if (request.method !== "POST") return err("Method Not Allowed", 405);
+  await ensureSchema(env);
+  const user = await userFromApiKey(request, env);
+  if (!user) return mcpError(null, -32001, "APIキーが無効です", 401);
+  if (user._planRequired) return mcpError(null, -32002, "エクスポートプラン（有料）が必要です", 403);
+  if (mcpRateLimited(user.key_id)) return mcpError(null, -32003, "レート制限を超えました。少し待ってから再試行してください", 429);
+  if (ctx) ctx.waitUntil(
+    env.DB.prepare("UPDATE api_keys SET last_used_at = ? WHERE id = ?").bind(nowSec(), user.key_id).run().catch(() => {})
+  );
+  let msg;
+  try { msg = await request.json(); } catch (_) { return mcpError(null, -32700, "JSONとして読めません", 400); }
+  const id = msg?.id ?? null;
+  const method = msg?.method || "";
+  /* 通知（idなし）は202で受領のみ */
+  if (id === null && method.startsWith("notifications/")) return new Response(null, { status: 202 });
+  if (method === "initialize") {
+    const requested = msg?.params?.protocolVersion;
+    const supported = ["2025-03-26", "2024-11-05"];
+    return mcpResult(id, {
+      protocolVersion: supported.includes(requested) ? requested : "2025-03-26",
+      capabilities: { tools: {} },
+      serverInfo: { name: "watashi-no-hondana-no-techou", version: "1.0.0" },
+      instructions: "わたしの本棚の手帖の蔵書を読み取り専用で検索できます。search_items で「持っているか」を確認し、list_items で一覧、get_item で詳細を取得してください。",
+    });
+  }
+  if (method === "ping") return mcpResult(id, {});
+  if (method === "tools/list") return mcpResult(id, { tools: MCP_TOOLS });
+  if (method === "tools/call") {
+    const name = msg?.params?.name || "";
+    const args = msg?.params?.arguments || {};
+    try {
+      const data = await mcpCallTool(env, user, name, args);
+      return mcpResult(id, {
+        content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+        structuredContent: data,
+      });
+    } catch (e) {
+      return mcpResult(id, {
+        content: [{ type: "text", text: String(e?.message || e) }],
+        isError: true,
+      });
+    }
+  }
+  return mcpError(id, -32601, "対応していないメソッドです: " + method);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1969,6 +2213,9 @@ export default {
         return err("Not Found", 404);
       }
 
+      /* MCP連携（APIキー認証。Firebase認証とは別経路） */
+      if (path === "/mcp") return handleMcp(request, env, ctx);
+
       if (path.startsWith("/api/")) {
         await ensureSchema(env);
         const user = await currentUser(request, env);
@@ -1981,6 +2228,10 @@ export default {
         if (path === "/api/settings/public-collection" && request.method === "GET") return getPublicCollectionSettings(request, env, user);
         if (path === "/api/settings/public-collection" && request.method === "PUT") return updatePublicCollectionSettings(request, env, user);
         if (path === "/api/license/redeem" && request.method === "POST") return redeemLicense(request, env, user);
+        if (path === "/api/api-keys" && request.method === "GET") return listApiKeys(env, user);
+        if (path === "/api/api-keys" && request.method === "POST") return createApiKey(request, env, user);
+        let km;
+        if ((km = path.match(/^\/api\/api-keys\/(\d+)\/revoke$/)) && request.method === "POST") return revokeApiKey(env, user, parseInt(km[1]));
         if (path === "/api/billing/checkout" && request.method === "POST") return billingCheckout(request, env, user);
         if (path === "/api/billing/cancel" && request.method === "POST") return billingCancelState(request, env, user, true);
         if (path === "/api/billing/resume" && request.method === "POST") return billingCancelState(request, env, user, false);

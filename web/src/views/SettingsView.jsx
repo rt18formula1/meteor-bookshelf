@@ -125,7 +125,7 @@ function PlanCard({ subscription, onChanged }) {
         状態: <strong>{subStatusText(subscription)}</strong>
       </p>
       <p className="muted small">
-        外部へのエクスポート（CSV / Excel のダウンロード、Google スプレッドシート書き出し、Notion 連携の実行）は有料プランでご利用いただけます。それ以外の機能はすべて無料です。
+        外部へのエクスポート（CSV / Excel のダウンロード、Google スプレッドシート書き出し、Notion 連携の実行、MCP連携）は有料プランでご利用いただけます。それ以外の機能はすべて無料です。
         期限が切れると書き出し・Notion 同期は止まりますが、書き出し済みのファイルや Notion のページはそのまま残ります。
       </p>
       <label>
@@ -367,6 +367,150 @@ function NotionCard({ subActive }) {
   );
 }
 
+
+/* MCP連携カード。APIキーを発行し、Muse / ChatGPT 等のAIから蔵書を検索できるようにする。
+   キーの平文は発行直後だけ表示され、再表示はできない。利用はエクスポートプラン加入者のみ。 */
+function McpCard({ subActive }) {
+  const { toast } = useApp();
+  const [loaded, setLoaded] = useState(false);
+  const [keys, setKeys] = useState([]);
+  const [mcpUrl, setMcpUrl] = useState("https://bookshelf.meteora-cs.com/mcp");
+  const [name, setName] = useState("");
+  const [issuing, setIssuing] = useState(false);
+  const [issuedKey, setIssuedKey] = useState("");
+  const [error, setError] = useState("");
+
+  const reload = async () => {
+    try {
+      const r = await api("/api/api-keys");
+      setKeys(r.keys || []);
+      if (r.mcp_url) setMcpUrl(r.mcp_url);
+    } catch (_) {}
+    setLoaded(true);
+  };
+  useEffect(() => { reload(); }, []);
+
+  const issue = async () => {
+    setIssuing(true);
+    setError("");
+    setIssuedKey("");
+    try {
+      const r = await apiJson("/api/api-keys", "POST", { name: name.trim() });
+      if (r.ok && r.api_key) {
+        setIssuedKey(r.api_key);
+        setName("");
+        toast("APIキーを発行しました");
+        reload();
+      } else {
+        setError(r.error || "発行できませんでした");
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setIssuing(false);
+    }
+  };
+
+  const revoke = async (k) => {
+    if (!window.confirm(`APIキー（末尾 ${k.key_hint}）を失効しますか？このキーを使っているAIからは接続できなくなります。`)) return;
+    try {
+      await apiJson(`/api/api-keys/${k.id}/revoke`, "POST", {});
+      toast("APIキーを失効しました");
+      reload();
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+
+  const copyText = async (text, label) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`${label}をコピーしました`);
+    } catch (_) {
+      toast("コピーできませんでした。手動で選択してコピーしてください");
+    }
+  };
+
+  const fmtDate = (ts) => (ts ? fmtSubDate(ts) : "—");
+  const activeKeys = keys.filter((k) => !k.revoked);
+
+  return (
+    <div className="card">
+      <h3>MCP連携（AIから蔵書を検索）</h3>
+      <p className="muted small">
+        APIキーを発行すると、MuseやChatGPTなどのAIから「あの本、持ってたっけ？」と聞いて蔵書を検索できるようになります。
+        AIができるのは検索・一覧・詳細の取得だけで、追加や削除はできません。
+      </p>
+      {subActive === false && (
+        <p className="small" style={{ color: "#b03030", margin: "4px 0 8px" }}>
+          MCP連携の利用にはエクスポートプラン（有料）が必要です。
+        </p>
+      )}
+      <label>
+        キーの名前（任意。用途が分かる名前）
+        <input
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="例: Muse用"
+          autoComplete="off"
+          disabled={!loaded}
+        />
+      </label>
+      <div className="row-gap wrap">
+        <button className="btn-primary" onClick={issue} disabled={!loaded || issuing || subActive === false}>
+          {issuing ? "発行中…" : "APIキーを発行する"}
+        </button>
+      </div>
+      {error && <p className="small" style={{ marginTop: 10, color: "#b03030" }}>{error}</p>}
+      {issuedKey && (
+        <div style={{ marginTop: 12, border: "1px solid #e8dcc8", borderRadius: 8, padding: 12 }}>
+          <p className="small" style={{ margin: "0 0 6px" }}>
+            <strong>発行したAPIキーです。この画面を離れると再表示できません。</strong>
+            安全な場所に保存してください。
+          </p>
+          <div className="row-gap wrap" style={{ alignItems: "center" }}>
+            <code style={{ wordBreak: "break-all", flex: "1 1 240px" }}>{issuedKey}</code>
+            <button className="btn-secondary" onClick={() => copyText(issuedKey, "APIキー")}>コピー</button>
+          </div>
+        </div>
+      )}
+      {activeKeys.length > 0 && (
+        <div style={{ marginTop: 14 }}>
+          <p className="small" style={{ margin: "0 0 6px" }}><strong>有効なAPIキー</strong></p>
+          {activeKeys.map((k) => (
+            <div key={k.id} className="row-gap wrap" style={{ alignItems: "center", marginBottom: 6 }}>
+              <span className="small" style={{ flex: "1 1 200px" }}>
+                {k.name || "（名前なし）"}　末尾 {k.key_hint}　発行 {fmtDate(k.created_at)}　最終利用 {fmtDate(k.last_used_at)}
+              </span>
+              <button className="btn-secondary" onClick={() => revoke(k)}>失効する</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ marginTop: 14, borderTop: "1px solid #e8dcc8", paddingTop: 12 }}>
+        <p className="small" style={{ margin: "0 0 6px" }}><strong>接続方法</strong></p>
+        <p className="muted small" style={{ margin: "0 0 6px" }}>
+          お使いのAIのMCPサーバー設定に、下のURLを登録し、認証ヘッダーにAPIキーを設定してください。
+        </p>
+        <div className="row-gap wrap" style={{ alignItems: "center", marginBottom: 8 }}>
+          <code style={{ wordBreak: "break-all", flex: "1 1 240px" }}>{mcpUrl}</code>
+          <button className="btn-secondary" onClick={() => copyText(mcpUrl, "MCP URL")}>コピー</button>
+        </div>
+        <ol className="muted small" style={{ paddingLeft: 20, margin: "8px 0" }}>
+          <li>Museの場合: 設定のコネクタからカスタムコネクタを追加し、上のURLを入力します。ヘッダーを設定できる場合は Authorization に「Bearer 発行したAPIキー」を入れます</li>
+          <li>ChatGPTの場合: 設定のコネクタからMCPサーバーを追加し、上のURLとAPIキーを入力します</li>
+          <li>その他のMCPクライアントでも、Streamable HTTP形式で同じURLとヘッダーが使えます</li>
+        </ol>
+        <p className="muted small" style={{ margin: 0 }}>
+          APIキーはパスワードと同じ扱いにしてください。漏れた場合はこの画面から失効できます。
+          お問い合わせは support@meteora-cs.com までどうぞ。
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export default function SettingsView() {
   const { user, toast } = useApp();
   const [stats, setStats] = useState(null);
@@ -500,6 +644,7 @@ export default function SettingsView() {
       </div>
       <PlanCard subscription={subscription} onChanged={reloadSettings} />
       <NotionCard subActive={subscription ? subscription.active : undefined} />
+      <McpCard subActive={subscription ? subscription.active : undefined} />
       <div className="card">
         <h3>データのエクスポート</h3>
         <p className="muted small">自分の棚の全アイテムを、CSV / Excel ファイルでダウンロードしたり、Google スプレッドシートへ書き出したりできます。</p>
