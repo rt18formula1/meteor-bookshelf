@@ -1,3 +1,72 @@
+# AI検索・回答エンジンのクローラーを明示的に許可します（AEO）
 User-agent: *
 Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: GPTBot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: OAI-SearchBot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: ChatGPT-User
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: ClaudeBot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Claude-User
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: anthropic-ai
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: PerplexityBot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Perplexity-User
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Google-Extended
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Applebot-Extended
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: CCBot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Meta-ExternalAgent
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
+User-agent: Amazonbot
+Allow: /
+Allow: /api/public/
+Disallow: /api/
+
 Sitemap: https://bookshelf.meteora-cs.com/sitemap.xml
