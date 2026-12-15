@@ -116,6 +116,7 @@ export default function PromoView() {
           <a href="https://www.instagram.com/bookshelf_meteor/" target="_blank" rel="noopener noreferrer" style={{ color: "#b8620a", fontWeight: 700, textDecoration: "none" }}>Instagram</a>
           <a href="https://www.threads.com/@bookshelf_meteor" target="_blank" rel="noopener noreferrer" style={{ color: "#b8620a", fontWeight: 700, textDecoration: "none" }}>Threads</a>
           <a href="/legal/commerce-disclosure" style={{ color: "#b8620a", fontWeight: 700, textDecoration: "none" }}>特定商取引法に基づく表記</a>
+          <a href="mailto:support@meteora-cs.com" style={{ color: "#b8620a", fontWeight: 700, textDecoration: "none" }}>お問い合わせ：support@meteora-cs.com</a>
         </p>
         <p style={{ margin: 0 }}>© Meteor Creator Studio</p>
       </footer>
